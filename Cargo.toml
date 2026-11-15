@@ -1,3 +1,4 @@
+#[allow(cargo::redundant_homepage)]
 [package]
 name = "forbidden-bands"
 version = "0.3.2"
