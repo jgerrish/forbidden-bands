@@ -26,10 +26,7 @@
 #![warn(missing_docs)]
 #![warn(unsafe_code)]
 
-use std::{
-    ops::{Deref, DerefMut},
-    sync::RwLock,
-};
+use std::ops::{Deref, DerefMut};
 
 use rust_fsm::{state_machine, StateMachine};
 
@@ -324,30 +321,11 @@ pub struct ZsciiConfig {
     pub zscii_unicode_to_alphabet_a2: Map<String, Value>,
 }
 
-/// Configuration data for the ZSCII crate
-///
-/// We try to load this once on first use and then only read from it
-/// There is an overhead creating each ZsciiString getting a read
-/// lock on the config variable.
-pub static CONFIG: RwLock<Option<ZsciiConfig>> = RwLock::new(None);
-
 /// Load the configuration data from the ZSCII configuration string
 impl ZsciiConfig {
     /// Load the configuration data from the default configuration
     /// string
     pub fn load() -> std::result::Result<ZsciiConfig, crate::error::Error> {
-        // First see if the configuration is already loaded
-        {
-            let binding = CONFIG.read().expect("Should be able to get reader lock");
-
-            let test = binding.as_ref();
-
-            if let Some(zscii_config) = test {
-                return Ok(zscii_config.clone());
-            }
-        }
-
-        // Config was not already loaded
         let crate_config = crate::Config::load()?;
         if !crate_config.systems.contains_key("zscii") {
             return Err(crate::error::Error::new_with_message(String::from(
@@ -361,13 +339,6 @@ impl ZsciiConfig {
 
         let char_set_map = &zscii.character_set_map;
         let zscii_config: ZsciiConfig = serde_json::from_value(char_set_map.clone())?;
-
-        {
-            let mut lock_res = CONFIG
-                .write()
-                .expect("Should be able to acquire config lock");
-            *lock_res = Some(zscii_config.clone());
-        }
 
         Ok(zscii_config)
     }
@@ -802,9 +773,30 @@ fn encode_alphabet_a2_char(
 
     let unicode_code_point = u32::from(c).to_string();
 
+    // These two Option / Result mapping statements are convuluted.
+    // It's because of a decision in a higher-level function,
+    // encode_char, where I mix and match hash lookups and matches to
+    // test if a character is in A2.
+    //
+    // It needs to be refactored so this function only has one
+    // purpose.
     let res = unicode_to_alphabet_a2
         .get(&unicode_code_point)
-        .map(|value| value.as_u64().unwrap() as u8);
+        .map(|value| {
+            let v_opt = value.as_u64();
+            match v_opt {
+                Some(v) => Ok(v as u8),
+                None => Err(Error::InvalidCharacter),
+            }
+        });
+
+    let res = match res {
+        Some(v_res) => match v_res {
+            Ok(v) => Ok(Some(v)),
+            Err(v) => Err(v),
+        },
+        None => Ok(None),
+    }?;
 
     match res {
         Some(r) => {
@@ -1013,7 +1005,7 @@ impl<'config, const L: usize> ZsciiString<'config, L> {
     ///
     /// ```
     /// use forbidden_bands::{
-    ///     zscii::{ZsciiConfig, ZsciiString},
+    ///     zscii::{Error, ZsciiConfig, ZsciiString},
     ///     Config,
     ///     Configuration,
     /// };
@@ -1022,9 +1014,14 @@ impl<'config, const L: usize> ZsciiString<'config, L> {
     /// config.zmachine_version = Some(3);
     ///
     /// let ps = ZsciiString::new_with_config(&config, 2, [0x1c, 0xd9]);
-    /// let s: String = String::from(ps);
     ///
-    /// assert_eq!(s.to_string(), "bat")
+    /// let s_res = Result::<String, Error>::from(ps);
+    /// match s_res {
+    ///     Ok(s) => {
+    ///         assert_eq!(s.to_string(), "bat");
+    ///     }
+    ///     Err(_) => panic!(),
+    /// }
     /// ```
     pub fn new_with_config(config: &'config ZsciiConfig, len: usize, data: [u8; L]) -> Self {
         ZsciiString { config, len, data }
@@ -1035,7 +1032,7 @@ impl<'config, const L: usize> ZsciiString<'config, L> {
     /// # Examples
     ///
     /// ```
-    /// use forbidden_bands::zscii::{ZsciiConfig, ZsciiString};
+    /// use forbidden_bands::zscii::{Error, ZsciiConfig, ZsciiString};
     ///
     /// let lowercase = "if";
     /// let s: String = String::from(lowercase);
@@ -1045,17 +1042,21 @@ impl<'config, const L: usize> ZsciiString<'config, L> {
     /// let mut zscii_config = ZsciiConfig::load().expect("Error loading config");
     /// zscii_config.zmachine_version = Some(1);
     ///
-    /// let zs_res = ZsciiString::<2>::from_str_with_config(&zscii_config, &s);
+    /// let zs_res = ZsciiString::<_>::from_str_with_config(&zscii_config, &s);
     ///
     /// if let Ok(zs) = zs_res {
     ///     assert_eq!(zs.len, 2);
     ///     assert_eq!(zs.data, expected);
     ///
-    ///     let s: String = String::from(zs);
-    ///
-    ///     assert_eq!(s, lowercase);
+    ///     let s_res = Result::<String, Error>::from(zs);
+    ///     match s_res {
+    ///         Ok(s) => {
+    ///             assert_eq!(s, lowercase);
+    ///         }
+    ///         Err(_) => panic!(),
+    ///     }
     /// } else {
-    ///     assert!(false);
+    ///     panic!();
     /// }
     ///
     /// ```
@@ -1272,7 +1273,7 @@ impl Iterator for IntoZCharactersIter {
 }
 
 /// This function decodes a 5-bit z-character
-fn decode_char(state: &mut State, c: u8) -> Option<char> {
+fn decode_char(state: &mut State, c: u8) -> Result<Option<char>, Error> {
     let d: Option<char> = match c {
         0x00 => char::from_u32(0x20),
         0x01 => {
@@ -1372,25 +1373,8 @@ fn decode_char(state: &mut State, c: u8) -> Option<char> {
                 }
             };
             match alphabet {
-                Alphabet::A0 => char::from_u32(
-                    get_character(&alphabet, c)
-                        .unwrap_or_else(|_| panic!("Should decode character: {:?} {}", alphabet, c))
-                        .into(),
-                ),
-                Alphabet::A1 => {
-                    char::from_u32(
-                        get_character(&alphabet, c)
-                            .unwrap_or_else(|_| {
-                                panic!("Should decode character: {:?} {}", alphabet, c)
-                            })
-                            .into(),
-                    )
-                    // let zchar_result = get_character(&alphabet, c);
-                    // match zchar_result {
-                    // 	Ok(zchar) => char::from_u32(zchar.into()),
-                    // 	Err(e) => panic!("{:?}", e),
-                    // }
-                }
+                Alphabet::A0 => char::from_u32(get_character(&alphabet, c)?.into()),
+                Alphabet::A1 => char::from_u32(get_character(&alphabet, c)?.into()),
                 Alphabet::A2 => {
                     state.ten_bit_zscii_mode = true;
                     None
@@ -1409,26 +1393,22 @@ fn decode_char(state: &mut State, c: u8) -> Option<char> {
                     shift_alphabet(state.alphabet, ShiftState::Down)
                 }
             };
-            char::from_u32(
-                get_character(&alphabet, c)
-                    .unwrap_or_else(|_| panic!("Should decode character: {:?} {}", alphabet, c))
-                    .into(),
-            )
+            char::from_u32(get_character(&alphabet, c)?.into())
         }
         _ => None,
     };
 
-    d
+    Ok(d)
 }
 
-impl<const L: usize> From<&ZsciiString<'_, L>> for String {
+impl<const L: usize> From<&ZsciiString<'_, L>> for Result<String, Error> {
     /// Create a String from a reference to a ZsciiString
     ///
     /// # Examples
     ///
     /// ```
     /// use forbidden_bands::{
-    ///     zscii::{ZsciiConfig, ZsciiString},
+    ///     zscii::{Error, ZsciiConfig, ZsciiString},
     ///     Config,
     ///     Configuration,
     /// };
@@ -1437,19 +1417,31 @@ impl<const L: usize> From<&ZsciiString<'_, L>> for String {
     /// config.zmachine_version = Some(3);
     ///
     /// let ps = ZsciiString::new_with_config(&config, 4, [0x65, 0xae, 0xa9, 0x65]);
-    /// let s: String = String::from(ps);
+    /// let s_res = Result::<String, Error>::from(ps);
     ///
-    /// assert_eq!(s.to_string(), "thief");
+    /// match s_res {
+    ///     Ok(s) => {
+    ///         assert_eq!(s.to_string(), "thief");
+    ///     }
+    ///     Err(_) => panic!(),
+    /// }
     /// ```
-    fn from(s: &ZsciiString<L>) -> String {
+    // fn from(s: &ZsciiString<L>) -> Result<String, Error> {
+    fn from(s: &ZsciiString<L>) -> Result<String, Error> {
         let mut state = State::new(
             s.config
                 .zmachine_version
                 .expect("The Z-Machine config should have a version"),
         );
 
-        s.into_iter()
+        let string: String = s
+            .into_iter()
             .filter_map(|c| {
+                // Maybe process_results (Rust lift) is what we want here
+                // instead of filter_map_ok
+                // The "processor" can be collect() (except this isn't of the same type
+                // as the previous iterator elements).
+                // .filter_map_ok(|c| {
                 // the ZsciiString iterator feeds us 5-bit words, we
                 // don't need to worry about the encoding of those
                 // words into bytes.
@@ -1465,11 +1457,51 @@ impl<const L: usize> From<&ZsciiString<'_, L>> for String {
 
                         match decode_ten_bit_zchar_result {
                             Ok(r) => match r {
-                                Some(x) => char::from_u32(x.into()),
+                                Some(x) => {
+                                    let opt = char::from_u32(x.into());
+                                    // There are a lot of Rust methods
+                                    // on Option and Result that
+                                    // transform Results into Options
+                                    // and vice-versa or perform some
+                                    // operation on only Ok or Err or
+                                    // Some or None results.
+                                    //
+                                    // Many of these have been added
+                                    // just in the last couple of years.
+                                    //
+                                    // In addition, they may differ
+                                    // from method names in Haskell or
+                                    // other functional languages with
+                                    // Option or Maybe types.
+                                    //
+                                    // This combined with common blind
+                                    // adoption of automated AI
+                                    // refactoring of clippy output
+                                    // means people may not be
+                                    // learning their standard
+                                    // libraries.  I know even with
+                                    // manual code I'm not happy with
+                                    // my knowledge retention.  So
+                                    // this comment is for myself and
+                                    // others who feel the same in the
+                                    // future.
+                                    //
+                                    // opt.map(Ok) is equivalanet to
+                                    // the below:
+                                    //
+                                    // match opt {
+                                    // 	Some(c) => {
+                                    // 	    Some(Ok(c))
+                                    // 	}
+                                    // 	None => None
+                                    // }
+                                    opt.map(Ok)
+                                }
                                 None => None,
                             },
                             Err(e) => {
-                                panic!("Error: {:?}", e);
+                                // Some(Err(Error::InvalidCharacter))
+                                Some(Err(e))
                             }
                         }
                     } else {
@@ -1477,21 +1509,30 @@ impl<const L: usize> From<&ZsciiString<'_, L>> for String {
                         None
                     }
                 } else {
-                    decode_char(&mut state, c)
+                    let dc_res = decode_char(&mut state, c);
+                    match dc_res {
+                        Ok(dc) => dc.map(Ok),
+                        Err(dc) => Some(Err(dc)),
+                    }
                 }
             })
-            .collect()
+            // .filter_map_ok()
+            // .process_results(|iter| iter.collect())?;
+            // .collect()?;
+            .collect::<Result<String, _>>()?;
+
+        Ok(string)
     }
 }
 
-impl<const L: usize> From<ZsciiString<'_, L>> for String {
+impl<const L: usize> From<ZsciiString<'_, L>> for Result<String, Error> {
     /// Create a String from a ZsciiString
     ///
     /// # Examples
     ///
     /// ```
     /// use forbidden_bands::{
-    ///     zscii::{ZsciiConfig, ZsciiString},
+    ///     zscii::{Error, ZsciiConfig, ZsciiString},
     ///     Config,
     ///     Configuration,
     /// };
@@ -1500,12 +1541,18 @@ impl<const L: usize> From<ZsciiString<'_, L>> for String {
     /// config.zmachine_version = Some(3);
     ///
     /// let ps = ZsciiString::new_with_config(&config, 4, [0x65, 0xae, 0xa9, 0x65]);
-    /// let s: String = String::from(ps);
+    /// let s_res = Result::<String, Error>::from(ps);
     ///
-    /// assert_eq!(s.to_string(), "thief");
+    /// match s_res {
+    ///     Ok(s) => {
+    ///         assert_eq!(s.to_string(), "thief");
+    ///     }
+    ///     Err(_) => panic!(),
+    /// }
+    ///
     /// ```
-    fn from(s: ZsciiString<L>) -> String {
-        String::from(&s)
+    fn from(s: ZsciiString<L>) -> Result<String, Error> {
+        Result::<String, Error>::from(&s)
     }
 }
 
@@ -1514,7 +1561,7 @@ mod tests {
     // use std::fmt::Write;
 
     use crate::zscii::{
-        get_character, shift_alphabet, shift_alphabet_down, shift_alphabet_up, Alphabet,
+        get_character, shift_alphabet, shift_alphabet_down, shift_alphabet_up, Alphabet, Error,
         ShiftState, ShiftType, State, ZsciiConfig, ZsciiString,
     };
 
@@ -1836,10 +1883,13 @@ mod tests {
         zscii_config.zmachine_version = Some(3);
         let ps = ZsciiString::new_with_config(&zscii_config, 4, [0x65, 0xae, 0xa9, 0x65]);
 
-        let s: String = String::from(ps);
+        // This round-trip pattern is repeated in a lot of the unit
+        // tests.  It saves space, but it probably is an anti-pattern.
+        let res: Result<String, Error> = Result::<String, Error>::from(ps);
 
-        assert_eq!(s.len(), 5);
-        assert_eq!(s.to_string(), "thief");
+        assert!(res.is_ok());
+        assert_eq!(res.as_ref().unwrap().len(), 5);
+        assert_eq!(res.as_ref().unwrap().to_string(), "thief");
     }
 
     // Tests for encoding from Unicode to ZSCII and Z-characters
@@ -1859,9 +1909,10 @@ mod tests {
         assert_eq!(zs.len, 4);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, lowercase);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), lowercase);
     }
 
     #[test]
@@ -1870,8 +1921,8 @@ mod tests {
         // ZSCII: [0x06, 0x02, 0x06], binary: [0b00110, 0b00010, 0b00110]
         // Z-Characters: [0b10011000, 0b01000110], hex: [0x98, 0x46]
 
-        let lowercase = "aA";
-        let s: String = String::from(lowercase);
+        let chars = "aA";
+        let s: String = String::from(chars);
 
         let expected: [u8; 2] = [0x98, 0x46];
 
@@ -1883,9 +1934,10 @@ mod tests {
         assert_eq!(zs.len, 2);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, lowercase);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), chars);
     }
 
     #[test]
@@ -1894,8 +1946,8 @@ mod tests {
         // ZSCII: [0x02, 0x06, 0x06], binary: [0b00010, 0b00110, 0b00110]
         // Z-Characters: [0b10001000, 0b11000110], hex: [0x88, 0xc6]
 
-        let lowercase = "Aa";
-        let s: String = String::from(lowercase);
+        let chars = "Aa";
+        let s: String = String::from(chars);
 
         let expected: [u8; 2] = [0x88, 0xc6];
 
@@ -1907,9 +1959,10 @@ mod tests {
         assert_eq!(zs.len, 2);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, lowercase);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), chars);
     }
 
     #[test]
@@ -1918,8 +1971,8 @@ mod tests {
         // ZSCII: [0x04, 0x06, 0x06], binary: [0b00100, 0b00110, 0b00110]
         // Z-Characters: [0b10010000, 0b11000110], hex: [0x90, 0xc6]
 
-        let lowercase = "AA";
-        let s: String = String::from(lowercase);
+        let uppercase = "AA";
+        let s: String = String::from(uppercase);
 
         let expected: [u8; 2] = [0x90, 0xc6];
 
@@ -1931,9 +1984,10 @@ mod tests {
         assert_eq!(zs.len, 2);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, lowercase);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), uppercase);
     }
 
     #[test]
@@ -1946,8 +2000,8 @@ mod tests {
 
         // Z-Characters: [0b10011000, 0b10000110], hex: [0x98, 0x86]
 
-        let lowercase = "aA";
-        let s: String = String::from(lowercase);
+        let chars = "aA";
+        let s: String = String::from(chars);
 
         let expected: [u8; 2] = [0x98, 0x86];
 
@@ -1959,9 +2013,10 @@ mod tests {
         assert_eq!(zs.len, 2);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, lowercase);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), chars);
     }
 
     #[test]
@@ -1974,8 +2029,8 @@ mod tests {
 
         // Z-Characters: [0b10010000, 0b11000110], hex: [0x90, 0xc6]
 
-        let lowercase = "Aa";
-        let s: String = String::from(lowercase);
+        let chars = "Aa";
+        let s: String = String::from(chars);
 
         let expected: [u8; 2] = [0x90, 0xc6];
 
@@ -1987,9 +2042,10 @@ mod tests {
         assert_eq!(zs.len, 2);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, lowercase);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), chars);
     }
 
     #[test]
@@ -2003,8 +2059,8 @@ mod tests {
         // Z-Characters: binary: [0b00010000, 0b11000100, 0b10011000, 0b10100101],
         //               hex: [0x10, 0xc4, 0x98, 0xa5]
 
-        let lowercase = "AA";
-        let s: String = String::from(lowercase);
+        let uppercase = "AA";
+        let s: String = String::from(uppercase);
 
         let expected: [u8; 4] = [0x10, 0xc4, 0x98, 0xa5];
 
@@ -2016,9 +2072,10 @@ mod tests {
         assert_eq!(zs.len, 4);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, lowercase);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), uppercase);
     }
 
     #[test]
@@ -2039,9 +2096,10 @@ mod tests {
         assert_eq!(zs.len, 18);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, lowercase);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), lowercase);
     }
 
     /// The Z-Machine Versions 1 and 2 support permanent shift
@@ -2049,8 +2107,8 @@ mod tests {
     /// in alphabet A1 or A2, we should use a permanent shift.
     #[test]
     fn zscii_version_1_from_unicode_uppercase_works() {
-        let lowercase = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        let s: String = String::from(lowercase);
+        let uppercase = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let s: String = String::from(uppercase);
 
         let expected: [u8; 18] = [
             0x10, 0xc7, 0x21, 0x2a, 0x2d, 0x8d, 0x39, 0xf0, 0x46, 0x53, 0x52, 0xb6, 0x5f, 0x19,
@@ -2065,9 +2123,10 @@ mod tests {
         assert_eq!(zs.len, 18);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, lowercase);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), uppercase);
     }
 
     /// The Z-Machine Versions 3 and above don't have a permanent shift
@@ -2075,8 +2134,8 @@ mod tests {
     /// character.
     #[test]
     fn zscii_version_3_from_unicode_uppercase_works() {
-        let lowercase = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-        let s: String = String::from(lowercase);
+        let uppercase = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let s: String = String::from(uppercase);
 
         let expected: [u8; 36] = [
             0x10, 0xc4, 0x1c, 0x88, 0x11, 0x24, 0x28, 0x8b, 0x11, 0x84, 0x34, 0x8e, 0x11, 0xe4,
@@ -2092,9 +2151,10 @@ mod tests {
         assert_eq!(zs.len, 36);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, lowercase);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), uppercase);
     }
 
     #[test]
@@ -2117,9 +2177,10 @@ mod tests {
         assert_eq!(zs.len, 2);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, chars);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), chars);
     }
 
     #[test]
@@ -2143,9 +2204,10 @@ mod tests {
         assert_eq!(zs.len, 4);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, chars);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), chars);
     }
 
     #[test]
@@ -2169,9 +2231,10 @@ mod tests {
         assert_eq!(zs.len, 4);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, chars);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), chars);
     }
 
     #[test]
@@ -2192,9 +2255,10 @@ mod tests {
         assert_eq!(zs.len, 18);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, chars);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), chars);
     }
 
     #[test]
@@ -2216,9 +2280,10 @@ mod tests {
         assert_eq!(zs.len, 34);
         assert_eq!(zs.data, expected);
 
-        let s: String = String::from(zs);
+        let res = Result::<String, Error>::from(zs);
 
-        assert_eq!(s, chars);
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap(), chars);
     }
 
     #[test]
@@ -2248,10 +2313,11 @@ mod tests {
 
         let ps = ZsciiString::new_with_config(&zscii_config, 4, z_characters);
 
-        let s: String = String::from(ps);
+        let res = Result::<String, Error>::from(ps);
 
-        assert_eq!(s.chars().count(), 1);
-        assert_eq!(s, 'ò'.to_string());
+        assert!(res.is_ok());
+        assert_eq!(res.as_ref().unwrap().chars().count(), 1);
+        assert_eq!(res.clone().unwrap(), 'ò'.to_string());
     }
 
     #[test]
@@ -2279,8 +2345,10 @@ mod tests {
 
         let ps = ZsciiString::new_with_config(&zscii_config, 4, z_characters);
 
-        let s: String = String::from(ps);
+        let res = Result::<String, Error>::from(ps);
 
+        assert!(res.is_ok());
+        let s = res.unwrap();
         assert_eq!(s.chars().count(), 1);
         assert_eq!(s, 'ò'.to_string());
     }
@@ -2326,4 +2394,58 @@ mod tests {
         assert_eq!(zs.len, 6);
         assert_eq!(zs.data, expected);
     }
+
+    #[test]
+    fn zscii_version_1_unsupported_ten_bit_character_fails() {
+        // Test that encoding an unimplemented ten-bit character fails
+        //
+        // Encoding Unicode 254:
+        // [0b00111, 0b11110] => [0x07, 0x1e]
+        //
+        // We need to shift to ten bit, so we need to be in ten-bit mode
+        // The final ZSCII is:
+        // [0x03, 0x06, 0x07, 0x1e]
+        //
+        // Encoded as zcharacters it is:
+        //
+        // 0b0 00011 00110 00111
+        // 0b1 11110 00101 00101
+        //
+        // [0b0000110011000111, 0b1111100010100101]
+        // -> [0b00001100, 0b11000111, 0b11111000, 0b10100101]
+        // -> [0xc, 0xc7, 0xf8, 0xa5]
+        let z_characters: [u8; 4] = [0xc, 0xc7, 0xf8, 0xa5];
+
+        let mut zscii_config = ZsciiConfig::load().expect("Error loading config");
+        zscii_config.zmachine_version = Some(1);
+
+        let ps = ZsciiString::new_with_config(&zscii_config, 4, z_characters);
+
+        let res = Result::<String, Error>::from(ps);
+
+        match res {
+            Ok(_) => {
+                panic!();
+            }
+            Err(e) => {
+                assert_eq!(e, Error::Unimplemented);
+            }
+        }
+    }
+
+    // TODO Add some tests to test error handling cases and cases
+    // around propagating errors.
+    //
+    // TODO: Test what happens when decode_ten_bit_zchar results an Err result
+    //       e.g. the ten-bit character is == 1024
+    //       This doesn't work.  but we can try another error result,
+    //       e.g. 254: 0b11111110
+    //       This lets us design some better error types too
+    //
+    //
+    // TODO: Test what happens when get_character returns an error.
+    // TODO: Test in alphabet A0 character 0x05
+    // TODO: Test in alphabet A1 character 0x05
+    // TODO: Test in alphabet A2 character 0x05
+    // TODO: Test in alphabet A2 character 0x06
 }

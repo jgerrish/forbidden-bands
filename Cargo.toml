@@ -1,7 +1,6 @@
-#[allow(cargo::redundant_homepage)]
 [package]
 name = "forbidden-bands"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 authors = ["Joshua Gerrish <jgerrish@gmail.com>"]
 description = "8-bit string handling library"
