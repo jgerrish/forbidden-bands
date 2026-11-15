@@ -1,13 +1,13 @@
+#[allow(cargo::redundant_homepage)]
 [package]
 name = "forbidden-bands"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 authors = ["Joshua Gerrish <jgerrish@gmail.com>"]
 description = "8-bit string handling library"
 keywords = ["8-bit", "unicode", "ascii", "string", "c64"]
 readme = "README.md"
 repository = "https://github.com/jgerrish/forbidden-bands"
-homepage = "https://github.com/jgerrish/forbidden-bands"
 license = "MIT"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

@@ -2,7 +2,7 @@
 #![warn(missing_docs)]
 #![warn(unsafe_code)]
 
-use std::{collections::HashMap, fs::File, io::BufReader, path::Path, sync::RwLock};
+use std::{collections::HashMap, fs::File, io::BufReader, path::Path};
 
 // See the notes about optional JSON support in the Cargo.toml file
 // #[cfg(feature = "json")]
@@ -55,15 +55,6 @@ pub struct Config {
     pub systems: HashMap<String, SystemConfig>,
 }
 
-/// The global configuration settings
-/// This is used by default if a custom configuration isn't used
-/// when creating a string.
-// Each string with configuration is a "reader" on the config data
-// structure.  There may be hundreds or thousands floating around.
-// Use a reader-writer lock type to keep track of them.  When the lock
-// count reaches zero, we can modify the config.
-pub static CONFIG: RwLock<Option<Config>> = RwLock::new(None);
-
 /// Trait that defines a set of methods that allow loading and
 /// unloading configuration data
 pub trait Configuration {
@@ -76,50 +67,17 @@ pub trait Configuration {
 }
 
 impl Configuration for Config {
-    // The config system is getting better, including caching.  But we
-    // still do a lot of heavy cloning of a data structure that is
-    // likely to increase in size.
-    //
     // One possible future improvement is a load function that let's
     // you pass in a closure, so we don't have to clone the data,
     // possibly only cloning individual systems, or not even that.
     fn load() -> std::result::Result<Config, error::Error> {
-        // First see if the configuration is already loaded
-        {
-            let binding = CONFIG.read().expect("Should be able to get reader lock");
-
-            let test = binding.as_ref();
-            if let Some(config) = test {
-                // Config has been loaded
-                return Ok(config.clone());
-            }
-        }
-
-        // Config has not been loaded yet
         let json_str = config_data::CONFIG_DATA;
         let config: Config = serde_json::from_str(json_str)?;
-        {
-            let mut lock_res = crate::CONFIG
-                .write()
-                .expect("Should be able to acquire config lock");
-            *lock_res = Some(config.clone());
-        }
 
         Ok(config)
     }
 
     fn load_from_file(filename: &str) -> std::result::Result<Config, error::Error> {
-        // First see if the configuration is already loaded
-        {
-            let binding = CONFIG.read().expect("Should be able to get reader lock");
-
-            let test = binding.as_ref();
-            if let Some(config) = test {
-                // Config has been loaded
-                return Ok(config.clone());
-            }
-        }
-
         // Config has not been loaded yet
         // read_to_string is inefficient see [``std::io::BufReader``]
         let path = Path::new(filename);
@@ -127,12 +85,6 @@ impl Configuration for Config {
         let reader = BufReader::new(file);
 
         let config: Config = serde_json::from_reader(reader)?;
-        {
-            let mut lock_res = crate::CONFIG
-                .write()
-                .expect("Should be able to acquire config lock");
-            *lock_res = Some(config.clone());
-        }
 
         Ok(config)
     }
